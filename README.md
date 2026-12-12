@@ -120,6 +120,14 @@ a time and waits for the Mac to settle after each, for up to 12 minutes, except 
 that was already up starts at once. A pair that a run booted shuts down before the next pair starts,
 so a release does not leave every simulator up at the same time.
 
+Two runs on one simulator take the app's focus from each other, and the test runner restarts. So
+`ios-test` does not start tests on a simulator that another `xcodebuild` names in its arguments,
+whether that run came through `ios-test` or straight through `xcodebuild test`. It prints the other
+run's process id and project, and takes a free iPhone or iPad on the same iOS instead. A simulator
+given with `--simulator` it never swaps, and one from `RELEASE_SIMULATORS` only for the same model:
+it waits for it, up to an hour, and then fails. If another run comes to the simulator during the
+tests and they fail, the table names that run.
+
 ## Requirements
 
 iOS 18 or later, and Swift 6 tools (Xcode 16 or later). Developed with Xcode 27.2, and tested on
