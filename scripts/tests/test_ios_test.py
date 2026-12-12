@@ -32,25 +32,50 @@ IOS_27_1 = "com.apple.CoreSimulator.SimRuntime.iOS-27-1"
 
 CORES = 10
 
+XCODEBUILD = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+
 
 def simulator(udid, name, state="Shutdown"):
     return {"udid": udid, "name": name, "state": state}
 
 
+def process(pid, args, name=XCODEBUILD, parent=1, folder="/Users/me/Developer/Other", until=None):
+    """A process on the Mac. It ends when the clock reaches until."""
+    return {
+        "pid": pid, "ppid": parent, "comm": name, "args": args, "cwd": folder, "until": until,
+    }
+
+
+def other_tests(pid, udid, until=None):
+    """Another project's tests, run straight through an xcodebuild whose path has a space."""
+    xcodebuild = "/Applications/Xcode 27.app/Contents/Developer/usr/bin/xcodebuild"
+    args = (
+        f"{xcodebuild} test -project ASLHelper.xcodeproj -scheme ASLHelper -destination id={udid} "
+        "-parallel-testing-enabled NO"
+    )
+    return process(pid, args, xcodebuild, folder="/Users/me/Developer/ASLHelper", until=until)
+
+
 class Run:
     """What xcodebuild does on one simulator."""
 
-    def __init__(self, status=0, log="", summary=None, passed=3):
+    def __init__(self, status=0, log="", summary=None, passed=3, during=(), checks=0, after=()):
         self.status = status
         self.log = log
         self.summary = summary if summary is not None else {"passedTests": passed}
+        self.during = list(during)  # processes that come and go while the tests run
+        self.checks = checks  # how many times ios-test looks for other runs before the tests end
+        self.after = list(after)  # processes that come as the tests end, and stay
 
 
 class Tools:
-    """Stands in for xcrun and xcodebuild, and keeps the commands it was given, in order."""
+    """Stands in for xcrun, xcodebuild, ps, and lsof. Keeps the commands it was given, in order."""
 
-    def __init__(self, devices):
+    def __init__(self, devices, clock):
         self.devices = devices
+        self.clock = clock
+        self.processes = []
+        self.next_pid = 50000
         self.commands = []
         self.settings = {}
         self.runs = {}
@@ -66,6 +91,10 @@ class Tools:
     def __call__(self, command, **options):
         with self.lock:
             self.commands.append(command)
+        if command[0] == "ps":
+            return self.ps(command)
+        if command[0] == "lsof":
+            return self.lsof(command)
         if command[0] == "xcodebuild":
             return self.xcodebuild(command, options["stdout"])
         if command[1] == "xcresulttool":
@@ -107,25 +136,76 @@ class Tools:
             return self.done(command, 1, stderr="No such bundle")
         return self.done(command, stdout=json.dumps(self.summaries[path]))
 
+    def running(self):
+        with self.lock:
+            return [p for p in self.processes if p["until"] is None or self.clock() < p["until"]]
+
+    def ps(self, command):
+        columns = option(command, "-o")
+        if columns == "pid=,ppid=,comm=":
+            lines = [f"{p['pid']:>6} {p['ppid']:>6} {p['comm']}" for p in self.running()]
+        elif columns == "pid=,args=":
+            lines = [f"{p['pid']:>6} {p['args']}" for p in self.running()]
+        else:
+            raise AssertionError(f"unexpected command: {command}")
+        return self.done(command, stdout="".join(f"{line}\n" for line in lines))
+
+    def lsof(self, command):
+        pid = int(option(command, "-p"))
+        found = [p for p in self.running() if p["pid"] == pid]
+        if not found:
+            return self.done(command, 1)
+        return self.done(command, stdout=f"p{pid}\nfcwd\nn{found[0]['cwd']}\n")
+
     def xcodebuild(self, command, output):
         if "build-for-testing" in command:
             output.write(self.build_log)
             if self.build_status:
                 output.write("error: it did not build\n")
             return self.done(command, self.build_status)
+        raise AssertionError(f"tests ran without Popen: {command}")
+
+    def popen(self, command, stdout, stderr):
+        with self.lock:
+            self.commands.append(command)
+        if command[0] != "xcodebuild" or "test-without-building" not in command:
+            raise AssertionError(f"unexpected command: {command}")
+        return Tests(self, command, stdout)
+
+
+class Tests:
+    """A test run of xcodebuild, as Popen starts it."""
+
+    def __init__(self, tools, command, output):
+        self.tools, self.command, self.output = tools, command, output
         udid = option(command, "-destination").removeprefix("id=")
-        if udid not in self.up:
+        if udid not in tools.up:
             raise AssertionError(f"tests ran on {udid}, which is down")
         if "-test-iterations" in command and option(command, "-test-iterations") == "1":
             raise AssertionError("xcodebuild refuses one iteration")
-        if self.barrier:
-            self.barrier.wait(timeout=5)
-        run = self.runs.get(udid, Run())
-        output.write(run.log)
-        path = option(command, "-resultBundlePath")
+        self.run = tools.runs.get(udid, Run())
+        self.checks = self.run.checks
+        # The process itself: a child of ios-test, so not another run.
+        with tools.lock:
+            tools.next_pid += 1
+            self.own = process(tools.next_pid, " ".join(command), parent=os.getpid())
+            tools.processes += [self.own, *self.run.during]
+
+    def wait(self, timeout=None):
+        if self.checks:
+            self.checks -= 1
+            raise subprocess.TimeoutExpired(self.command, timeout)
+        if self.tools.barrier:
+            self.tools.barrier.wait(timeout=5)
+        self.output.write(self.run.log)
+        path = option(self.command, "-resultBundlePath")
         Path(path).mkdir()  # xcodebuild refuses a path that exists.
-        self.summaries[path] = run.summary
-        return self.done(command, run.status)
+        self.tools.summaries[path] = self.run.summary
+        with self.tools.lock:
+            gone = [self.own, *self.run.during]
+            self.tools.processes = [p for p in self.tools.processes if p not in gone]
+            self.tools.processes += self.run.after
+        return self.run.status
 
 
 def option(command, name):
@@ -152,11 +232,12 @@ class IosTestCase(unittest.TestCase):
         os.chdir(folder.name)
         Path(".ios-test").write_text(self.config)
 
-        self.tools = Tools(json.loads(json.dumps(self.devices)))
+        self.tools = Tools(json.loads(json.dumps(self.devices)), lambda: self.clock)
         self.clock = 0
         self.loads = [1]
         for patch in (
             mock.patch("subprocess.run", self.tools),
+            mock.patch("subprocess.Popen", self.tools.popen),
             mock.patch("time.sleep", self.sleep),
             mock.patch("time.monotonic", lambda: self.clock),
             mock.patch("os.getloadavg", lambda: (self.next_load(), 0, 0)),
@@ -593,6 +674,151 @@ class Warnings(IosTestCase):
         self.assertIn("  App/File19.swift:12:5:", output)
         self.assertNotIn("App/File20.swift", output)
         self.assertIn("  and 5 more in test-logs/build-App.log", output)
+
+
+class BusySimulators(IosTestCase):
+    devices = {
+        IOS_18: [simulator("phone-18", "iPhone 16"), simulator("pro-18", "iPhone 16 Pro")],
+        IOS_26: [simulator("mini-26", "iPad mini (A17 Pro)")],
+        IOS_27: [
+            simulator("phone-27", "iPhone 17", "Booted"),
+            simulator("pro-27", "iPhone 17 Pro"),
+            simulator("max-27", "iPhone 17 Pro Max", "Booted"),
+            simulator("mini-27", "iPad mini (A17 Pro)"),
+            simulator("air-27", "iPad Air 13-inch (M4)"),
+        ],
+    }
+    holder = "xcodebuild of ASLHelper, PID 4242, in /Users/me/Developer/ASLHelper"
+
+    def busy(self, udid, until=None, pid=4242):
+        self.tools.processes.append(other_tests(pid, udid, until))
+
+    @property
+    def sleeps(self):
+        return [c[1] for c in self.tools.commands if c[0] == "sleep"]
+
+    def test_a_busy_iphone_gives_way_to_a_free_one_on_the_same_ios_that_is_up(self):
+        self.busy("phone-27")
+        code, output = self.ios_test("quick")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tested, ["max-27"])
+        self.assertIn(f"iPhone 17 (iOS 27.0) is busy: {self.holder}.\n", output)
+        self.assertIn("Running on iPhone 17 Pro Max (iOS 27.0) instead.\n", output)
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_stand_in_that_is_busy_too_is_passed_over(self):
+        self.busy("phone-27")
+        self.busy("max-27", pid=4343)
+        self.ios_test("quick")
+        self.assertEqual(self.tested, ["pro-27"])
+
+    def test_a_busy_ipad_gives_way_to_another_ipad(self):
+        self.busy("mini-27")
+        self.ios_test("close")
+        self.assertEqual(set(self.tested), {"phone-27", "air-27"})
+
+    def test_a_simulator_given_by_id_is_waited_for_and_not_swapped(self):
+        self.busy("phone-27", until=95)
+        code, output = self.ios_test("quick", "--simulator", "phone-27")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tested, ["phone-27"])
+        self.assertIn(
+            f"is busy: {self.holder}.\nIt was given with --simulator, so ios-test takes no other.\n"
+            "Waiting for iPhone 17 (iOS 27.0), up to 60 minutes…\n",
+            output,
+        )
+        self.assertIn("iPhone 17 (iOS 27.0) is free now.", output)
+        self.assertEqual(self.sleeps, [10] * 10)
+
+    def test_a_release_simulator_waits_for_one_of_its_model(self):
+        Path(".ios-test").write_text(self.config + "RELEASE_SIMULATORS=iPhone 16@18\n")
+        self.busy("phone-18", until=500)
+        _, output = self.ios_test("release")
+        self.assertIn("No other iPhone 16 on iOS 18.5 is free.\nWaiting for iPhone 16", output)
+        self.assertIn("phone-18", self.tested)
+        self.assertNotIn("pro-18", self.tested)
+
+    def test_the_wait_ends_with_an_error_at_the_limit(self):
+        self.busy("phone-27")
+        with mock.patch.object(ios_test, "BUSY_MINUTES", 5):
+            code, output = self.ios_test("quick", "--simulator", "phone-27")
+        self.assertEqual(code, 2)
+        self.assertIn(f"is still busy after 5 minutes: {self.holder}. Run again once", output)
+        self.assertEqual(self.test_runs, [])
+
+    def test_its_own_processes_and_the_shells_around_them_are_not_other_runs(self):
+        self.tools.processes += [
+            process(10, "/bin/zsh -c ios-test quick --simulator phone-27", "/bin/zsh"),
+            process(11, "pgrep -f phone-27", "pgrep"),
+            process(12, f"{XCODEBUILD} -destination id=phone-27", parent=os.getpid()),
+            process(13, f"{XCODEBUILD} test -destination id=pro-27"),
+        ]
+        self.tools.runs["phone-27"] = Run(checks=2)
+        code, output = self.ios_test("quick", "--simulator", "phone-27")
+        self.assertEqual(code, 0)
+        self.assertNotIn("busy", output)
+        self.assertEqual(self.sleeps, [])
+
+    def test_another_run_during_tests_that_fail_is_named_in_the_table(self):
+        restarted = "Restarting after unexpected exit\n"
+        self.tools.runs["phone-27"] = Run(
+            log=restarted, during=[other_tests(4242, "phone-27")], checks=1
+        )
+        code, output = self.ios_test("quick")
+        self.assertEqual(code, 1)
+        self.assertRegex(
+            output, r"ui +iPhone 17 \(iOS 27\.0\) +3 +0 +0  "
+            r"the test runner restarted, with ASLHelper \(PID 4242\) on the simulator\n",
+        )
+        details = f"\nui on iPhone 17 (iOS 27.0):\n  another run on the simulator: {self.holder}\n"
+        self.assertIn(details, output)
+
+    def test_another_run_during_tests_that_pass_changes_nothing(self):
+        self.tools.runs["phone-27"] = Run(during=[other_tests(4242, "phone-27")], checks=1)
+        code, output = self.ios_test("quick")
+        self.assertEqual(code, 0)
+        self.assertNotIn("ASLHelper", output)
+
+    def test_the_next_suite_waits_for_a_run_that_came_during_the_last(self):
+        self.tools.runs["phone-27"] = Run(after=[other_tests(4242, "phone-27", until=200)])
+        code, output = self.ios_test("close", "--simulator", "phone-27")
+        self.assertEqual(code, 0)
+        self.assertIn(f"busy: {self.holder}.\nWaiting for iPhone 17 (iOS 27.0), up to", output)
+        self.assertEqual(len(self.test_runs), 2)
+        self.assertGreaterEqual(self.clock, 200)
+
+    def test_a_suite_still_blocked_at_the_limit_did_not_run(self):
+        self.tools.runs["phone-27"] = Run(after=[other_tests(4242, "phone-27")])
+        with mock.patch.object(ios_test, "BUSY_MINUTES", 5):
+            code, output = self.ios_test("close", "--simulator", "phone-27")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.test_runs), 1)
+        self.assertRegex(
+            output, r"unit +iPhone 17 \(iOS 27\.0\) +0 +0 +0  "
+            r"did not run: busy for 5 minutes, with ASLHelper \(PID 4242\) on the simulator\n",
+        )
+        self.assertIn(self.holder, Path("test-logs/unit-iPhone-17-27.0.log").read_text())
+
+    def test_a_simulator_another_run_uses_stays_up(self):
+        Path(".ios-test").write_text(
+            "PROJECT=App.xcodeproj\nSCHEME=App\nUI_TESTS=AppUITests\n"
+            "RELEASE_SIMULATORS=iPad mini (A17 Pro)@26, iPhone 16@18\n"
+        )
+        self.tools.runs["mini-27"] = Run(after=[other_tests(4242, "mini-27")])
+        code, output = self.ios_test("release")
+        self.assertEqual(code, 0)
+        self.assertIn(f"iPad mini (A17 Pro) (iOS 27.0) stays up for another run: {self.holder}.", output)
+        self.assertNotIn(["xcrun", "simctl", "shutdown", "mini-27"], self.tools.commands)
+        self.assertIn("mini-27", self.tools.up)
+
+    def test_the_project_comes_from_the_arguments_or_the_folder(self):
+        def project(arguments, folder=None):
+            return ios_test.Xcodebuild(1, arguments, folder).project
+
+        workspace = "xcodebuild test -workspace /Users/me/My App/App.xcworkspace -scheme A"
+        self.assertEqual(project(workspace), "App")
+        self.assertEqual(project("xcodebuild test -scheme Kit", "~/Developer/Kit"), "Kit")
+        self.assertEqual(project("xcodebuild test -scheme Kit"), "an unknown project")
 
 
 if __name__ == "__main__":

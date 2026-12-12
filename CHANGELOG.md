@@ -6,6 +6,15 @@ the API.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
+### Added
+
+- `ios-test` does not start tests on a simulator that another `xcodebuild` uses, whether that run
+  came through `ios-test` or not. It names the other run's process and project, and takes a free
+  iPhone or iPad on the same iOS, or waits up to an hour for a simulator given with `--simulator`.
+  If another run comes to the simulator during the tests and they fail, the table names that run.
+
 ## [0.2.0] - 2026-11-19
 
 ### Added
@@ -47,7 +56,8 @@ the API.
 - `auditAccessibility(for:ignoring:)`.
 - `matching(identifier:label:)` on queries, and `NSPredicate.identifier(_:label:)`.
 
-[Unreleased]: https://github.com/AntonLPf/Stillwater/compare/0.2.0...HEAD
+[Unreleased]: https://github.com/AntonLPf/Stillwater/compare/0.3.0...HEAD
+[0.3.0]: https://github.com/AntonLPf/Stillwater/compare/0.2.0...0.3.0
 [0.2.0]: https://github.com/AntonLPf/Stillwater/compare/0.1.1...0.2.0
 [0.1.1]: https://github.com/AntonLPf/Stillwater/compare/0.1.0...0.1.1
 [0.1.0]: https://github.com/AntonLPf/Stillwater/releases/tag/0.1.0
