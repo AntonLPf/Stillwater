@@ -6,6 +6,11 @@ the API.
 
 ## [Unreleased]
 
+### Changed
+
+- `ios-test --help` and the README say how to run the unit tests alone: `--only` with a target's
+  name runs all of that target.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

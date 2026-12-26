@@ -6,6 +6,7 @@
     ios-test release               the same, and every simulator in RELEASE_SIMULATORS
     ios-test quick --simulator ID  that simulator
     ios-test quick --only Target/Class/test
+    ios-test quick --only AppTests the whole target: the unit tests alone
     ios-test quick --only Target/Class/test --iterations 3
 
 Settings come from .ios-test in the current folder (or --config), as KEY=value lines:
@@ -574,7 +575,8 @@ def main() -> int:
     parser.add_argument("stage", choices=["quick", "close", "release"])
     parser.add_argument("--simulator", help="a simulator's id, instead of choosing one")
     parser.add_argument(
-        "--only", action="append", help="Target/Class/test, instead of the whole suite; can repeat"
+        "--only", action="append",
+        help="Target/Class/test, or Target for all of one target, instead of the whole suite; can repeat",
     )
     parser.add_argument(
         "--iterations", type=int, default=1,
