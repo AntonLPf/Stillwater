@@ -497,6 +497,12 @@ class Commands(IosTestCase):
         self.assertNotIn("-only-testing:AppTests/B/three", ui)
         self.assertIn("-only-testing:AppTests/B/three", unit)
 
+    def test_only_with_a_target_alone_runs_all_of_that_target(self):
+        self.ios_test("quick", "--only", "AppTests")
+        [unit] = self.test_runs
+        self.assertIn("-only-testing:AppTests", unit)
+        self.assertNotIn("-only-testing:AppUITests", unit)
+
     def test_iterations_repeat_the_tests(self):
         self.ios_test("quick", "--iterations", "3")
         self.assertEqual(option(self.test_runs[0], "-test-iterations"), "3")
